@@ -76,9 +76,11 @@ def main():
     # 5. Initialize Data & Trainer
     print(f"Loading Source: {cfg['dataset']['source']}")
     train_set = FASDataset(
-        root_dir=cfg['dataset']['root_path'], 
+        root_dir=cfg['dataset']['root_path'],
         protocol=cfg['dataset']['source'],
         live_only=True,
+        use_rotation_aug=cfg['dataset'].get('use_rotation_aug', False),
+        rotation_root=cfg['dataset'].get('rotation_root', None),
     )
     
     train_loader = DataLoader(

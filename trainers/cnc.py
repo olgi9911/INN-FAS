@@ -72,9 +72,20 @@ class CNCTrainer:
         # If we want to use the mixture log_prob in the loss
         self.lambda_mixture = self.cfg.get('lambda_mixture', 0.1)
 
-    def compute_loss(self, output, label):
+        # Weight for the rotation pull-together constraint (live ↔ rotated).
+        # Computed in the post-INN latent space to push the model toward
+        # capturing low-level structure shared across rotations.
+        self.lambda_pull = self.cfg.get('lambda_pull', 0.1)
+
+    def compute_loss(self, output, label, num_pairs=0):
         """
         CNC Loss Logic.
+
+        When `num_pairs > 0`, the batch is assumed to be of the form
+            [live_0, ..., live_{num_pairs-1}, rot_0, ..., rot_{num_pairs-1}]
+        (i.e. live samples followed by their rotated counterparts, concatenated
+        along the batch axis). The post-INN latent `z_seq` is split into the
+        two halves and an MSE pull-together loss is added between them.
         """
         layer_logits = output["layer_logits"] # List of {enc, dec}
         maps = output["anomaly_maps"]         # [B, L, H, W]
@@ -123,17 +134,37 @@ class CNCTrainer:
         loss_mle /= self.model.vit_width
         
         # ======================================================================
+        # 4. Rotation Pull-Together Constraint (post-INN)
+        # ======================================================================
+        # Pulls the INN latent of an original live sample toward the INN latent
+        # of its rotated counterpart, encouraging the contraction mapping to
+        # capture low-level structure that is invariant to large rotations.
+        if num_pairs > 0 and "z_seq" in output:
+            z_seq = output["z_seq"]                  # [2*P, N, C]
+            z_orig = z_seq[:num_pairs]               # [P, N, C]
+            z_rot = z_seq[num_pairs:2 * num_pairs]   # [P, N, C]
+            loss_pull = F.mse_loss(z_orig, z_rot)
+        else:
+            loss_pull = torch.tensor(0.0, device=maps.device)
+
+        # ======================================================================
         # Total Loss
         # ======================================================================
-        total_loss = loss_distill + loss_constraint + self.lambda_mle * loss_mle
-        
+        total_loss = (
+            loss_distill
+            + loss_constraint
+            + self.lambda_mle * loss_mle
+            + self.lambda_pull * loss_pull
+        )
+
         return total_loss, {
             "loss": total_loss.item(),
             "distill": loss_distill.item(),
             "cls_enc": loss_cls_enc.item(),
             "cls_dec": loss_cls_dec.item(),
             # "moe": loss_moe.item()
-            "mle": loss_mle.item()
+            "mle": loss_mle.item(),
+            "pull": loss_pull.item(),
         }
 
     def train_epoch(self, train_loader, epoch):
@@ -145,17 +176,34 @@ class CNCTrainer:
             "cls_enc": 0.0,
             "cls_dec": 0.0,
             # "moe": 0.0
-            "mle": 0.0
+            "mle": 0.0,
+            "pull": 0.0,
         }
         # pbar = tqdm.tqdm(train_loader, desc=f"Epoch {epoch}", leave=False)
-        
+
         for batch in train_loader:
-            imgs, labels = batch
-            imgs, labels = imgs.to(self.device), labels.to(self.device)
-            
+            # Two batch formats are supported:
+            #   - (imgs, labels): legacy single-image-per-item.
+            #   - (imgs, rot_imgs, labels): rotation-augmented mode; the live
+            #     and rotated images are stacked on the batch axis so all
+            #     existing losses apply identically to both halves (1:1 ratio).
+            if len(batch) == 3:
+                imgs, rot_imgs, labels = batch
+                imgs = imgs.to(self.device, non_blocking=True)
+                rot_imgs = rot_imgs.to(self.device, non_blocking=True)
+                labels = labels.to(self.device, non_blocking=True)
+                num_pairs = imgs.shape[0]
+                imgs = torch.cat([imgs, rot_imgs], dim=0)
+                labels = torch.cat([labels, labels], dim=0)
+            else:
+                imgs, labels = batch
+                imgs = imgs.to(self.device, non_blocking=True)
+                labels = labels.to(self.device, non_blocking=True)
+                num_pairs = 0
+
             with torch.amp.autocast("cuda", enabled=self.scaler is not None):
                 output = self.model(imgs)
-                loss, loss_dict = self.compute_loss(output, labels)
+                loss, loss_dict = self.compute_loss(output, labels, num_pairs=num_pairs)
                 
             self.optimizer.zero_grad()
                 

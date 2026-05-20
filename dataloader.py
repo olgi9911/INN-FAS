@@ -1,4 +1,5 @@
 import os
+import random
 import torch
 import numpy as np
 from torch.utils.data import Dataset
@@ -6,6 +7,18 @@ from torchvision import transforms
 import torchvision.transforms.functional as TF
 from PIL import Image
 from pathlib import Path
+
+# Mapping protocol codes to FAS_AUG on-disk domain folder names.
+# FAS_AUG layout: <rotation_root>/<Domain>/real/<file>.png
+#                 <rotation_root>/<Domain>/rotation/<angle>/<file>.png
+FAS_AUG_DOMAIN_MAP = {
+    'O': 'Oulu',
+    'C': 'Casia',
+    'I': 'Idiap',
+    'M': 'Msu',
+}
+FAS_AUG_ROTATION_ANGLES = ['90', '180', '270']
+
 
 class FASDataset(Dataset):
     """
@@ -25,16 +38,26 @@ class FASDataset(Dataset):
     where label_tensor contains the binary label.
     """
 
-    def __init__(self, root_dir, protocol, transform=None, live_only=False):
+    def __init__(self, root_dir, protocol, transform=None, live_only=False,
+                 use_rotation_aug=False, rotation_root=None):
         """
         Args:
             root_dir (string): Root directory containing the 'domain-generalization' folder.
             protocol (list of strings): List of datasets to use, e.g., ['O', 'Ca', 'I', 'M'].
             transform (callable, optional): Transform to be applied on a sample.
+            live_only (bool): If True, load only live samples.
+            use_rotation_aug (bool): If True (and live_only=True), switch to FAS_AUG-based
+                training where each item yields a (live_png, rotated_png) pair. The rotation
+                angle is sampled uniformly from {90, 180, 270} so that the live:rotated ratio
+                stays at 1:1.
+            rotation_root (str|Path): Root of the FAS_AUG layout
+                (e.g. /shared/shared/FAS_AUG). Required when use_rotation_aug is True.
         """
         self.root_dir = Path(root_dir)
         self.transform = transform
         self.live_only = live_only
+        self.use_rotation_aug = use_rotation_aug and live_only
+        self.rotation_root = Path(rotation_root) if rotation_root is not None else None
         self.protocol_map = {
             'O': 'Oulu',
             'C': 'casia',
@@ -47,6 +70,40 @@ class FASDataset(Dataset):
             'mask_silicone' : 'mask_silicone_RGB',
             'funny_eyes' : 'funny_eyes_RGB',
         }
+
+        # ---- Rotation-augmented training mode -------------------------------
+        # When enabled, training data is read as PNG files from FAS_AUG. Each
+        # item is a paired (real_image, rotated_image) where the rotated image
+        # is the same source file under rotation/<angle>/. This yields a 1:1
+        # live:rotated ratio per __getitem__ call.
+        if self.use_rotation_aug:
+            if self.rotation_root is None:
+                raise ValueError("use_rotation_aug=True requires `rotation_root`.")
+            self.real_paths = []
+            for p in protocol:
+                if p not in FAS_AUG_DOMAIN_MAP:
+                    print(f"Warning: Protocol '{p}' has no FAS_AUG mapping. Skipping.")
+                    continue
+                domain = FAS_AUG_DOMAIN_MAP[p]
+                real_dir = self.rotation_root / domain / 'real'
+                rot_base = self.rotation_root / domain / 'rotation'
+                if not real_dir.exists():
+                    print(f"Warning: real dir not found: {real_dir}")
+                    continue
+                # Only keep files that exist in every rotation subdir.
+                for fname in sorted(os.listdir(real_dir)):
+                    if not fname.lower().endswith('.png'):
+                        continue
+                    real_p = real_dir / fname
+                    if all((rot_base / a / fname).exists() for a in FAS_AUG_ROTATION_ANGLES):
+                        self.real_paths.append((domain, fname, real_p, rot_base))
+            if not self.real_paths:
+                raise RuntimeError(
+                    f"No FAS_AUG samples loaded from {self.rotation_root} for protocol {protocol}."
+                )
+            self.total_labels = np.zeros(len(self.real_paths), dtype=np.int64)
+            self.total_images = self.real_paths  # placeholder; __getitem__ loads on demand
+            return
 
         all_live_images = []
         all_spoof_images = []
@@ -114,14 +171,44 @@ class FASDataset(Dataset):
     def __len__(self):
         return len(self.total_images)
 
+    def _default_transform(self):
+        return transforms.Compose([
+            transforms.Resize((224, 224)),
+            transforms.ToTensor(),
+            transforms.Normalize(
+                mean=[0.48145466, 0.4578275, 0.40821073],
+                std=[0.26862954, 0.26130258, 0.27577711],
+            ),
+        ])
+
     def __getitem__(self, idx):
         """
         Fetches a sample from the dataset.
-        
+
         Returns:
-            tuple: (primary_image_tensor, dummy_scm_tensor, labels_tensor)
-                   to maintain compatibility with the hierarchical dataloader.
+            - If use_rotation_aug=True:
+                (live_image_tensor, rotated_image_tensor, label_tensor)
+              The rotation angle is sampled uniformly from {90, 180, 270}.
+            - Otherwise:
+                (image_tensor, label_tensor)
         """
+        if self.use_rotation_aug:
+            _, fname, real_p, rot_base = self.real_paths[idx]
+            angle = random.choice(FAS_AUG_ROTATION_ANGLES)
+            rot_p = rot_base / angle / fname
+            try:
+                live_img = Image.open(real_p).convert('RGB')
+                rot_img = Image.open(rot_p).convert('RGB')
+            except Exception as e:
+                print(f"Error loading FAS_AUG pair at {real_p} / {rot_p}: {e}")
+                return self.__getitem__((idx + 1) % len(self))
+
+            tfm = self.transform if self.transform is not None else self._default_transform()
+            live_tensor = tfm(live_img)
+            rot_tensor = tfm(rot_img)
+            label_tensor = torch.tensor(int(self.total_labels[idx]), dtype=torch.long)
+            return live_tensor, rot_tensor, label_tensor
+
         img_data = self.total_images[idx]
         binary_label = self.total_labels[idx]
 

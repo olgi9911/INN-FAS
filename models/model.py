@@ -355,5 +355,8 @@ class CNC_FAS(nn.Module):
             "log_prior_main": log_prior_main,
             "log_prior_mixture": log_prior_mixture,
             "log_post": log_post,
-            "final_map": final_map
+            "final_map": final_map,
+            # INN latent (post-contraction) sequence — used for the rotation
+            # pull-together constraint when training with rotated samples.
+            "z_seq": z_seq,
         }

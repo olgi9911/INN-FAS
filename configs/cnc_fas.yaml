@@ -1,9 +1,14 @@
 dataset:
-  root_path: "/shared"
-  test_path: "/shared"
+  root_path: "/shared/shared"
+  test_path: "/shared/shared"
   source: 'oci'    # c, i, o, m, ci, ..., cio, ..., ciom
   target: 'm'    # c, i, o, m, ci, ..., cio, ..., ciom
   num_workers: 8
+  # FAS_AUG-based rotation augmentation. When enabled, training pulls live
+  # PNGs from `rotation_root/<Domain>/real/` and pairs each with a randomly
+  # selected rotation (90/180/270) from `rotation_root/<Domain>/rotation/`.
+  use_rotation_aug: true
+  rotation_root: "/shared/shared/FAS_AUG"
 
 model:
   backbone: "ViT-B/16"      # Options: ViT-B/16, ViT-L/14
@@ -24,3 +29,6 @@ train:
 optimizer:
   type: "adam"
   weight_decay: 0.000001
+
+# Weight on the rotation pull-together constraint (live ↔ rotated INN latent).
+lambda_pull: 0.1
