@@ -14,7 +14,16 @@ model:
   backbone: "ViT-B/16"      # Options: ViT-B/16, ViT-L/14
   feature_layers: [3, 4, 5]
   n_ctx: 12                 # Length of learnable prompt
-  ctx_init: ""              # Initialization text (empty for random)
+  # CoOp-style natural-text init for the learnable prompt context. Anchors
+  # prompts near CLIP's text-image alignment instead of random vectors.
+  # When set, n_ctx is overridden by the token count of this string.
+  ctx_init: "a photo of a"  # Empty string = random init (legacy behavior)
+  # Fixed prompts used by the zero-shot CLIP head (model output
+  # `clip_zs_score`). The pair below was the diagnostic's strongest signal.
+  zs_live_prompts:
+    - "a photo of a real human face"
+  zs_spoof_prompts:
+    - "a photo of a printed face on paper"
 
 train:
   precision: "fp32"      # Options: "amp" or "fp32"
@@ -32,3 +41,10 @@ optimizer:
 
 # Weight on the rotation pull-together constraint (live ↔ rotated INN latent).
 lambda_pull: 0.1
+
+# Zero-shot CLIP distillation weight. Constrains the trained spoof_score to
+# rank-correlate with CLIP's zero-shot text-image score on each training
+# batch, anchoring the pipeline to CLIP's pretrained knowledge. Both scores
+# are standardized per-batch before MSE so absolute scales don't matter.
+# 0.0 disables. Try 1.0 first; raise if the trained model still drifts.
+lambda_zs_distill: 10.0

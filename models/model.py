@@ -239,7 +239,25 @@ class CNC_FAS(nn.Module):
         # Freeze CLIP parameters
         for p in self.clip_visual.parameters(): p.requires_grad = False
         for p in self.text_encoder.parameters(): p.requires_grad = False
-        
+
+        # Zero-shot CLIP head: precompute text embeddings for fixed
+        # natural-language prompts. Used to produce a teacher signal
+        # (clip_zs_score) that anchors the trained pipeline to CLIP's
+        # pretrained text-image alignment via the distillation loss.
+        live_prompts  = cfg.get('zs_live_prompts',
+                                ["a photo of a real human face"])
+        spoof_prompts = cfg.get('zs_spoof_prompts',
+                                ["a photo of a printed face on paper"])
+        with torch.no_grad():
+            live_tok  = clip.tokenize(live_prompts)
+            spoof_tok = clip.tokenize(spoof_prompts)
+            live_emb  = F.normalize(clip_model.encode_text(live_tok).float(),  dim=-1)
+            spoof_emb = F.normalize(clip_model.encode_text(spoof_tok).float(), dim=-1)
+            live_emb  = F.normalize(live_emb.mean(0, keepdim=True),  dim=-1)
+            spoof_emb = F.normalize(spoof_emb.mean(0, keepdim=True), dim=-1)
+        self.register_buffer("zs_live_text",  live_emb)   # (1, 512)
+        self.register_buffer("zs_spoof_text", spoof_emb)  # (1, 512)
+
         self.hooks = {}
         for idx in self.feat_layers:
             self.clip_visual.transformer.resblocks[idx].register_forward_hook(
@@ -249,7 +267,15 @@ class CNC_FAS(nn.Module):
     def forward(self, image):
         self.hooks = {}
         with torch.no_grad():
-            _ = self.clip_visual(image)
+            # Capture CLIP's final 512-dim image embedding (text-aligned)
+            # while running the same forward pass that populates the hooks.
+            clip_final = self.clip_visual(image).float()
+            clip_final = F.normalize(clip_final, dim=-1)
+            # Zero-shot spoof score: higher = more spoof-like. Detached by
+            # construction (inside no_grad); used as a teacher in training.
+            sim_live  = (clip_final @ self.zs_live_text.T).squeeze(-1)
+            sim_spoof = (clip_final @ self.zs_spoof_text.T).squeeze(-1)
+            clip_zs_score = sim_spoof - sim_live
         
         B = image.shape[0]
         # Collect sequences (CLS + Patches) from all hooked layers
@@ -359,4 +385,6 @@ class CNC_FAS(nn.Module):
             # INN latent (post-contraction) sequence — used for the rotation
             # pull-together constraint when training with rotated samples.
             "z_seq": z_seq,
+            # Zero-shot CLIP score — teacher signal for distillation loss.
+            "clip_zs_score": clip_zs_score,
         }

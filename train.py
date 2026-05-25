@@ -19,24 +19,24 @@ def get_time_str(start_time):
 
 def print_header():
     """Prints the table header"""
-    print("-" * 110)
+    print("-" * 117)
     print(f"{' ' * 36}** Starting CNC-FAS Model Training! **")
-    print("-" * 110)
+    print("-" * 117)
     # Header Structure: 
     # Valid: APCER, BPCER, HTER, AUC
     # Train: LR, Distill, Const, MoE, Total
     h_epoch = "| epoch |"
     h_valid = f" { 'VALID':^26} |"
-    h_train = f" { 'Train':^36} |"
+    h_train = f" { 'Train':^43} |"
     h_best  = f" {'Current Best':^14} |"
     h_time  = f" {'time':^13} |"
     print(h_epoch + h_valid + h_train + h_best + h_time)    
     
     sub_valid = "APCER  BPCER   HTER    AUC"   # 5 + 2 + 5 + 2 + 5 + 2 + 5 = 26
-    sub_train = "   lr     L_dis  L_con  L_mle  L_tot" # 8 + 2 + 5 + 2 + 5 + 2 + 5 + 2 + 5 = 36
+    sub_train = "   lr     L_dis  L_con  L_mle  L_zs   L_tot" # 8+2+5+2+5+2+5+2+4+3+5 = 43
     sub_best  = " HTER     AUC "               # 5 + 4 + 5 = 14
     print(f"|       | {sub_valid} | {sub_train} | {sub_best} |               |")
-    print("-" * 110)
+    print("-" * 117)
 
 def main():
     # 1. Load Config (Merging args + yaml + generating exp name)
@@ -129,11 +129,15 @@ def main():
             current_lr = trainer.optimizer.param_groups[0]['lr']
             valid_str = f"{metrics['APCER']*100:5.2f}  {metrics['BPCER']*100:5.2f}  {metrics['HTER']*100:5.2f}  {metrics['AUC']*100:5.2f}"
         
-            # Train: lr, L_dist, L_cons, L_mle, L_total
+            # Train: lr, L_dist, L_cons, L_mle, L_zs, L_total
             # Note: L_cons = cls_enc + 0.1*cls_dec. Let's just print cls_enc or sum them for brevity.
             # Let's use L_cons derived roughly from the dict or just print components.
             l_cons = loss_dict['cls_enc'] + 0.1 * loss_dict['cls_dec']
-            train_str = f"{current_lr:.6f}  {loss_dict['distill']:.3f}  {l_cons:.3f}  {loss_dict['mle']:.3f}  {loss_dict['loss']:.3f}"
+            train_str = (
+                f"{current_lr:.6f}  {loss_dict['distill']:.3f}  {l_cons:.3f}  "
+                f"{loss_dict['mle']:.3f}  {loss_dict.get('zs', 0.0):.3f}  "
+                f"{loss_dict['loss']:.3f}"
+            )
             
             # Best: HTER, AUC
             best_str = f"{best_hter*100:5.2f}    {best_auc*100:5.2f}"

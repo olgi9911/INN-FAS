@@ -77,6 +77,13 @@ class CNCTrainer:
         # capturing low-level structure shared across rotations.
         self.lambda_pull = self.cfg.get('lambda_pull', 0.1)
 
+        # Zero-shot CLIP distillation weight. The trained spoof_score is
+        # constrained to rank training samples the same way as CLIP's
+        # zero-shot text-image cosine gap does — anchors the pipeline to
+        # CLIP's pretrained alignment rather than drifting into a
+        # CIM-specific manifold. 0.0 disables.
+        self.lambda_zs_distill = self.cfg.get('lambda_zs_distill', 0.0)
+
     def compute_loss(self, output, label, num_pairs=0):
         """
         CNC Loss Logic.
@@ -134,6 +141,26 @@ class CNCTrainer:
         loss_mle /= self.model.vit_width
         
         # ======================================================================
+        # 3b. Zero-shot CLIP Distillation
+        # ======================================================================
+        # Live-only training has only one true label, so absolute-value
+        # distillation isn't meaningful. Instead, standardize both signals
+        # within the batch and MSE on the result — this maximizes the
+        # rank/correlation between trained spoof_score and the zero-shot
+        # clip_zs_score teacher, regardless of their different scales.
+        if self.lambda_zs_distill > 0 and "clip_zs_score" in output:
+            spoof_score   = output["spoof_score"]
+            clip_zs_score = output["clip_zs_score"].detach()
+            if spoof_score.numel() > 1:
+                s_std = (spoof_score - spoof_score.mean()) / (spoof_score.std() + 1e-6)
+                t_std = (clip_zs_score - clip_zs_score.mean()) / (clip_zs_score.std() + 1e-6)
+                loss_zs = F.mse_loss(s_std, t_std)
+            else:
+                loss_zs = torch.tensor(0.0, device=maps.device)
+        else:
+            loss_zs = torch.tensor(0.0, device=maps.device)
+
+        # ======================================================================
         # 4. Rotation Pull-Together Constraint (post-INN)
         # ======================================================================
         # Pulls the INN latent of an original live sample toward the INN latent
@@ -155,6 +182,7 @@ class CNCTrainer:
             + loss_constraint
             + self.lambda_mle * loss_mle
             + self.lambda_pull * loss_pull
+            + self.lambda_zs_distill * loss_zs
         )
 
         return total_loss, {
@@ -165,6 +193,7 @@ class CNCTrainer:
             # "moe": loss_moe.item()
             "mle": loss_mle.item(),
             "pull": loss_pull.item(),
+            "zs": loss_zs.item(),
         }
 
     def train_epoch(self, train_loader, epoch):
@@ -178,6 +207,7 @@ class CNCTrainer:
             # "moe": 0.0
             "mle": 0.0,
             "pull": 0.0,
+            "zs": 0.0,
         }
         # pbar = tqdm.tqdm(train_loader, desc=f"Epoch {epoch}", leave=False)
 
