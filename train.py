@@ -1,3 +1,4 @@
+import math
 import os
 import yaml
 import sys
@@ -10,6 +11,13 @@ from trainers.cnc import CNCTrainer
 from dataloader import FASDataset
 from torch.utils.data import DataLoader
 
+def fmt_loss(v, width=5, decimals=3):
+    for d in range(decimals, -1, -1):
+        s = f"{v:.{d}f}"
+        if len(s) <= width:
+            return s.rjust(width)
+    return f"{v:.0e}".rjust(width)
+
 def get_time_str(start_time):
     """Formats elapsed time as 'X min Y sec'"""
     elapsed = time.time() - start_time
@@ -19,24 +27,24 @@ def get_time_str(start_time):
 
 def print_header():
     """Prints the table header"""
-    print("-" * 117)
-    print(f"{' ' * 36}** Starting CNC-FAS Model Training! **")
-    print("-" * 117)
-    # Header Structure: 
+    print("-" * 124)
+    print(f"{' ' * 39}** Starting CNC-FAS Model Training! **")
+    print("-" * 124)
+    # Header Structure:
     # Valid: APCER, BPCER, HTER, AUC
-    # Train: LR, Distill, Const, MoE, Total
+    # Train: LR, Distill, Const, MLE, ZS, Pull, Total
     h_epoch = "| epoch |"
     h_valid = f" { 'VALID':^26} |"
-    h_train = f" { 'Train':^43} |"
+    h_train = f" { 'Train':^50} |"
     h_best  = f" {'Current Best':^14} |"
     h_time  = f" {'time':^13} |"
-    print(h_epoch + h_valid + h_train + h_best + h_time)    
-    
-    sub_valid = "APCER  BPCER   HTER    AUC"   # 5 + 2 + 5 + 2 + 5 + 2 + 5 = 26
-    sub_train = "   lr     L_dis  L_con  L_mle  L_zs   L_tot" # 8+2+5+2+5+2+5+2+4+3+5 = 43
-    sub_best  = " HTER     AUC "               # 5 + 4 + 5 = 14
+    print(h_epoch + h_valid + h_train + h_best + h_time)
+
+    sub_valid = "APCER  BPCER   HTER    AUC"
+    sub_train = "   lr     L_dis  L_con  L_mle  L_zs  L_pull  L_tot"
+    sub_best  = " HTER     AUC "
     print(f"|       | {sub_valid} | {sub_train} | {sub_best} |               |")
-    print("-" * 117)
+    print("-" * 124)
 
 def main():
     # 1. Load Config (Merging args + yaml + generating exp name)
@@ -111,14 +119,27 @@ def main():
     best_auc = 0.0
     start_time = time.time()
 
+    total_epochs = cfg['train']['epochs']
+    photo_cfg = cfg.get('photometric_aug', {})
+    photo_ceiling = photo_cfg.get('ceiling', 0.0)
+    photo_warmup = photo_cfg.get('warmup_epochs', 0)
+    if photo_ceiling > 0:
+        print(f"Photometric aug: ceiling={photo_ceiling:.2f}, warmup={photo_warmup} epochs, cosine ramp")
+
     print_header()
-    
+
     # 6. Training Loop
-    for epoch in range(1, cfg['train']['epochs'] + 1):
+    for epoch in range(1, total_epochs + 1):
+        if photo_ceiling > 0 and epoch > photo_warmup:
+            progress = (epoch - photo_warmup) / max(total_epochs - photo_warmup, 1)
+            train_set.photo_intensity = photo_ceiling * 0.5 * (1 - math.cos(math.pi * progress))
+        else:
+            train_set.photo_intensity = 0.0
+
         loss_dict = trainer.train_epoch(train_loader, epoch)
         # print(f"Epoch {epoch} | Loss: {loss:.5f}")
 
-        if epoch % cfg['train']['eval_every'] == 0 or epoch == cfg['train']['epochs']:
+        if epoch % cfg['train']['eval_every'] == 0 or epoch == total_epochs:
             metrics = trainer.evaluate(val_loader)
 
             is_best = metrics['HTER'] < best_hter or (metrics['HTER'] == best_hter and metrics['AUC'] > best_auc)
@@ -133,10 +154,11 @@ def main():
             # Note: L_cons = cls_enc + 0.1*cls_dec. Let's just print cls_enc or sum them for brevity.
             # Let's use L_cons derived roughly from the dict or just print components.
             l_cons = loss_dict['cls_enc'] + 0.1 * loss_dict['cls_dec']
+            fl = fmt_loss
             train_str = (
-                f"{current_lr:.6f}  {loss_dict['distill']:.3f}  {l_cons:.3f}  "
-                f"{loss_dict['mle']:.3f}  {loss_dict.get('zs', 0.0):.3f}  "
-                f"{loss_dict['loss']:.3f}"
+                f"{current_lr:.6f}  {fl(loss_dict['distill'])}  {fl(l_cons)}  "
+                f"{fl(loss_dict['mle'])}  {fl(loss_dict.get('zs', 0.0))}  "
+                f"{fl(loss_dict.get('pull', 0.0))}   {fl(loss_dict['loss'])}"
             )
             
             # Best: HTER, AUC

@@ -56,6 +56,7 @@ class FASDataset(Dataset):
         self.root_dir = Path(root_dir)
         self.transform = transform
         self.live_only = live_only
+        self.photo_intensity = 0.0
         self.use_rotation_aug = use_rotation_aug and live_only
         self.rotation_root = Path(rotation_root) if rotation_root is not None else None
         self.protocol_map = {
@@ -181,6 +182,26 @@ class FASDataset(Dataset):
             ),
         ])
 
+    def _apply_photometric_aug(self, img):
+        t = self.photo_intensity
+        if t <= 0:
+            return img
+
+        img = TF.adjust_brightness(img, 1.0 + random.uniform(-0.4 * t, 0.4 * t))
+        img = TF.adjust_contrast(img, 1.0 + random.uniform(-0.4 * t, 0.4 * t))
+        img = TF.adjust_saturation(img, 1.0 + random.uniform(-0.4 * t, 0.4 * t))
+        img = TF.adjust_hue(img, random.uniform(-0.1 * t, 0.1 * t))
+
+        if random.random() < 0.5 * t:
+            sigma = random.uniform(0.1, max(0.11, 2.0 * t))
+            img = TF.gaussian_blur(img, kernel_size=5, sigma=sigma)
+
+        arr = np.array(img, dtype=np.float32)
+        arr += np.random.normal(0, max(15.0 * t, 1e-6), arr.shape).astype(np.float32)
+        img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8))
+
+        return img
+
     def __getitem__(self, idx):
         """
         Fetches a sample from the dataset.
@@ -202,6 +223,9 @@ class FASDataset(Dataset):
             except Exception as e:
                 print(f"Error loading FAS_AUG pair at {real_p} / {rot_p}: {e}")
                 return self.__getitem__((idx + 1) % len(self))
+
+            live_img = self._apply_photometric_aug(live_img)
+            rot_img = self._apply_photometric_aug(rot_img)
 
             tfm = self.transform if self.transform is not None else self._default_transform()
             live_tensor = tfm(live_img)
@@ -237,7 +261,8 @@ class FASDataset(Dataset):
                 processed_img = processed_img.astype(np.uint8)
             
             primary_image = Image.fromarray(processed_img)
-            
+            primary_image = self._apply_photometric_aug(primary_image)
+
         except Exception as e:
             print(f"Error converting numpy array to image at index {idx}. Error: {e}")
             print(f"Original shape: {img_data.shape}, dtype: {img_data.dtype}")

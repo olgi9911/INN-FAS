@@ -39,6 +39,13 @@ optimizer:
   type: "adam"
   weight_decay: 0.000001
 
+# Progressive photometric augmentation. Starts at zero intensity for
+# `warmup_epochs` (letting the model learn clean low-level features first),
+# then cosine-ramps to `ceiling` over the remaining epochs. 0.0 disables.
+photometric_aug:
+  ceiling: 0.5
+  warmup_epochs: 0
+
 # Weight on the rotation pull-together constraint (live ↔ rotated INN latent).
 lambda_pull: 0.1
 
