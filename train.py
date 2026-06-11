@@ -1,3 +1,4 @@
+import copy
 import math
 import os
 import yaml
@@ -5,9 +6,9 @@ import sys
 import time
 from utils.logger import Logger
 # Import your config loader
-from utils.config import load_config 
+from utils.config import load_config
 # Import your trainer
-from trainers.cnc import CNCTrainer 
+from trainers.cnc import CNCTrainer
 from dataloader import FASDataset
 from torch.utils.data import DataLoader
 
@@ -25,110 +26,75 @@ def get_time_str(start_time):
     seconds = int(elapsed % 60)
     return f"{minutes} min {seconds} sec"
 
-def print_header():
+def print_header(title="CNC-FAS Model Training"):
     """Prints the table header"""
-    print("-" * 124)
-    print(f"{' ' * 39}** Starting CNC-FAS Model Training! **")
-    print("-" * 124)
-    # Header Structure:
+    print("-" * 132)
+    print(f"{' ' * 43}** Starting {title}! **")
+    print("-" * 132)
     # Valid: APCER, BPCER, HTER, AUC
-    # Train: LR, Distill, Const, MLE, ZS, Pull, Total
+    # Train: LR, Distill, Const, MLE, ZS, Pull, Orth, Total
     h_epoch = "| epoch |"
     h_valid = f" { 'VALID':^26} |"
-    h_train = f" { 'Train':^50} |"
+    h_train = f" { 'Train':^58} |"
     h_best  = f" {'Current Best':^14} |"
     h_time  = f" {'time':^13} |"
     print(h_epoch + h_valid + h_train + h_best + h_time)
 
     sub_valid = "APCER  BPCER   HTER    AUC"
-    sub_train = "   lr     L_dis  L_con  L_mle  L_zs  L_pull  L_tot"
+    sub_train = "   lr     L_dis  L_con  L_mle  L_zs  L_pull L_ort  L_tot"
     sub_best  = " HTER     AUC "
     print(f"|       | {sub_valid} | {sub_train} | {sub_best} |               |")
-    print("-" * 124)
+    print("-" * 132)
 
-def main():
-    # 1. Load Config (Merging args + yaml + generating exp name)
-    cfg = load_config()
-    
-    # 2. Setup Directories
-    # Structure: output_dir / experiment_name /
-    root_output_dir = cfg['train']['output_dir']
-    exp_name = cfg['name']
-    
-    exp_save_path = os.path.join(root_output_dir, exp_name)
-    os.makedirs(exp_save_path, exist_ok=True)
-    
-    # Update config with the specific experiment path for the trainer to use later
-    cfg['exp_save_path'] = exp_save_path
 
-    # 3. Save Current Config (exp_name.yaml)
-    cfg_filename = f"{cfg['dataset']['source']}_to_{cfg['dataset']['target']}.yaml"
-    cfg_save_path = os.path.join(exp_save_path, cfg_filename)
-
-    with open(cfg_save_path, 'w', encoding='utf-8') as file:
-        yaml.dump(cfg, file, allow_unicode=True, default_flow_style=False)
-    
-    print(f"Config saved to: {cfg_save_path}")
-
-    # 4. Save Logs (exp_name_log.txt)
-    log_filename = f"{cfg['dataset']['source']}_to_{cfg['dataset']['target']}_log.txt"
-    log_save_path = os.path.join(exp_save_path, log_filename)
-    
-    sys.stdout = Logger()
-    sys.stdout.open(log_save_path)
-    
-    # print(f"Experiment started: {exp_name}")
-    print(f"Logging to: {log_save_path}")
-    print("-" * 30)
-
-    # 5. Initialize Data & Trainer
-    print(f"Loading Source: {cfg['dataset']['source']}")
+def build_train_loader(cfg, use_rotation_aug):
+    """Builds the source-domain training dataset/loader for a given augmentation regime."""
     train_set = FASDataset(
         root_dir=cfg['dataset']['root_path'],
         protocol=cfg['dataset']['source'],
         live_only=True,
-        use_rotation_aug=cfg['dataset'].get('use_rotation_aug', False),
+        use_rotation_aug=use_rotation_aug,
         rotation_root=cfg['dataset'].get('rotation_root', None),
     )
-    
     train_loader = DataLoader(
-        train_set, 
-        batch_size=cfg['train']['batch_size'], 
-        shuffle=True, 
+        train_set,
+        batch_size=cfg['train']['batch_size'],
+        shuffle=True,
         num_workers=cfg['dataset']['num_workers'],
-        pin_memory=True
+        pin_memory=True,
     )
+    return train_set, train_loader
 
-    print(f"Loading Target: {cfg['dataset']['target']}")
-    val_set = FASDataset(
-        root_dir=cfg['dataset']['test_path'], 
-        protocol=cfg['dataset']['target'],
-    )
-    
-    val_loader = DataLoader(
-        val_set,
-        batch_size=cfg['train']['batch_size'], 
-        shuffle=False, 
-        num_workers=cfg['dataset']['num_workers'],
-        pin_memory=True
-    )
+
+def run_stage(cfg, val_loader, exp_save_path, *, stage, total_epochs,
+              use_rotation_aug, photo_ceiling, photo_warmup,
+              best_filename, stage1_ckpt=None, title="CNC-FAS Model Training"):
+    """
+    Runs one training stage to completion. Saves the single best-by-AUC
+    checkpoint (overwriting) to `exp_save_path/best_filename` and returns its
+    path. When `stage1_ckpt` is given (Stage 2), the Stage-1 [V1] tokens are
+    loaded and frozen via the trainer hand-off before training.
+    """
+    train_set, train_loader = build_train_loader(cfg, use_rotation_aug)
 
     trainer = CNCTrainer(cfg)
+    if stage1_ckpt is not None:
+        trainer.load_stage1_checkpoint(stage1_ckpt)
+        print(f"[Stage {stage}] Loaded & froze Stage-1 [V1] from {stage1_ckpt}")
+
+    if photo_ceiling > 0:
+        print(f"[Stage {stage}] Photometric aug: ceiling={photo_ceiling:.2f}, "
+              f"warmup={photo_warmup} epochs, cosine ramp")
+    aug_desc = "rotation+photometric" if use_rotation_aug else "OFF"
+    print(f"[Stage {stage}] Augmentation: {aug_desc} | epochs: {total_epochs}")
 
     best_hter = float('inf')
-    best_auc = 0.0
+    best_auc = -1.0
+    best_path = os.path.join(exp_save_path, best_filename)
     start_time = time.time()
 
-    total_epochs = cfg['train']['epochs']
-    photo_cfg = cfg.get('photometric_aug', {})
-    photo_ceiling = photo_cfg.get('ceiling', 0.0)
-    photo_warmup = photo_cfg.get('warmup_epochs', 0)
-    if photo_ceiling > 0:
-        print(f"Photometric aug: ceiling={photo_ceiling:.2f}, warmup={photo_warmup} epochs, cosine ramp")
+    print_header(title=title)
 
-    print_header()
-
-    # 6. Training Loop
     for epoch in range(1, total_epochs + 1):
         if photo_ceiling > 0 and epoch > photo_warmup:
             progress = (epoch - photo_warmup) / max(total_epochs - photo_warmup, 1)
@@ -137,43 +103,147 @@ def main():
             train_set.photo_intensity = 0.0
 
         loss_dict = trainer.train_epoch(train_loader, epoch)
-        # print(f"Epoch {epoch} | Loss: {loss:.5f}")
 
         if epoch % cfg['train']['eval_every'] == 0 or epoch == total_epochs:
             metrics = trainer.evaluate(val_loader)
 
-            is_best = metrics['HTER'] < best_hter or (metrics['HTER'] == best_hter and metrics['AUC'] > best_auc)
-            if is_best:
-                best_hter = metrics['HTER']
+            # Save the single best-by-AUC model for this stage (overwrite).
+            if metrics['AUC'] > best_auc:
                 best_auc = metrics['AUC']
-            
+                best_hter = metrics['HTER']
+                trainer.save_model(best_path)
+
             current_lr = trainer.optimizer.param_groups[0]['lr']
             valid_str = f"{metrics['APCER']*100:5.2f}  {metrics['BPCER']*100:5.2f}  {metrics['HTER']*100:5.2f}  {metrics['AUC']*100:5.2f}"
-        
-            # Train: lr, L_dist, L_cons, L_mle, L_zs, L_total
-            # Note: L_cons = cls_enc + 0.1*cls_dec. Let's just print cls_enc or sum them for brevity.
-            # Let's use L_cons derived roughly from the dict or just print components.
+
             l_cons = loss_dict['cls_enc'] + 0.1 * loss_dict['cls_dec']
             fl = fmt_loss
             train_str = (
                 f"{current_lr:.6f}  {fl(loss_dict['distill'])}  {fl(l_cons)}  "
                 f"{fl(loss_dict['mle'])}  {fl(loss_dict.get('zs', 0.0))}  "
-                f"{fl(loss_dict.get('pull', 0.0))}   {fl(loss_dict['loss'])}"
+                f"{fl(loss_dict.get('pull', 0.0))}  {fl(loss_dict.get('orth', 0.0))}  "
+                f"{fl(loss_dict['loss'])}"
             )
-            
-            # Best: HTER, AUC
+
             best_str = f"{best_hter*100:5.2f}    {best_auc*100:5.2f}"
-            
-            # Time
             time_str = get_time_str(start_time)
-            
-            # 6. Print Row
+
             print(f"|  {epoch:2d}   | {valid_str} | {train_str} | {best_str} | {time_str:^13} |")
-        
-        # Save checkpoints into the experiment folder
-        if cfg['train']['save_ckpt'] and epoch % 5 == 0:
-            ckpt_path = os.path.join(exp_save_path, f"epoch_{epoch}.pth")
-            trainer.save_model(ckpt_path)
+
+    print(f"[Stage {stage}] Best AUC={best_auc*100:.2f} (HTER={best_hter*100:.2f}) "
+          f"saved to {best_path}")
+    return best_path
+
+
+def make_stage_cfg(cfg, stage, total_epochs):
+    """Builds a per-stage config: injects the two-stage model params and epoch count."""
+    ts = cfg.get('two_stage', {})
+    stage_cfg = copy.deepcopy(cfg)
+    stage_cfg['train']['epochs'] = total_epochs
+
+    # Two-stage prompt-learner params live in the model section.
+    m = stage_cfg.setdefault('model', {})
+    m['stage'] = stage
+    m['n_ctx1'] = ts.get('n_ctx1', m.get('n_ctx', 12))
+    m['n_ctx2'] = ts.get('n_ctx2', 8)
+    if 'stage1_classnames' in ts:
+        m['stage1_classnames'] = ts['stage1_classnames']
+    if 'stage2_classnames' in ts:
+        m['stage2_classnames'] = ts['stage2_classnames']
+
+    # Orthogonality only applies to Stage 2.
+    stage_cfg['lambda_orth'] = ts.get('lambda_orth', 0.5) if stage == 2 else 0.0
+    return stage_cfg
+
+
+def main():
+    # 1. Load Config (Merging args + yaml + generating exp name)
+    cfg = load_config()
+
+    # 2. Setup Directories: output_dir / experiment_name /
+    root_output_dir = cfg['train']['output_dir']
+    exp_name = cfg['name']
+    exp_save_path = os.path.join(root_output_dir, exp_name)
+    os.makedirs(exp_save_path, exist_ok=True)
+    cfg['exp_save_path'] = exp_save_path
+
+    # 3. Save Current Config
+    cfg_filename = f"{cfg['dataset']['source']}_to_{cfg['dataset']['target']}.yaml"
+    cfg_save_path = os.path.join(exp_save_path, cfg_filename)
+    with open(cfg_save_path, 'w', encoding='utf-8') as file:
+        yaml.dump(cfg, file, allow_unicode=True, default_flow_style=False)
+    print(f"Config saved to: {cfg_save_path}")
+
+    # 4. Logging
+    log_filename = f"{cfg['dataset']['source']}_to_{cfg['dataset']['target']}_log.txt"
+    log_save_path = os.path.join(exp_save_path, log_filename)
+    sys.stdout = Logger()
+    sys.stdout.open(log_save_path)
+    print(f"Logging to: {log_save_path}")
+    print("-" * 30)
+
+    # 5. Validation data (shared across stages)
+    print(f"Loading Target: {cfg['dataset']['target']}")
+    val_set = FASDataset(
+        root_dir=cfg['dataset']['test_path'],
+        protocol=cfg['dataset']['target'],
+    )
+    val_loader = DataLoader(
+        val_set,
+        batch_size=cfg['train']['batch_size'],
+        shuffle=False,
+        num_workers=cfg['dataset']['num_workers'],
+        pin_memory=True,
+    )
+
+    print(f"Loading Source: {cfg['dataset']['source']}")
+
+    ts = cfg.get('two_stage', {})
+    photo_cfg = cfg.get('photometric_aug', {})
+
+    if ts.get('enabled', False):
+        # ============================================================
+        # Two-stage coarse-to-fine curriculum (Stage 1 -> Stage 2)
+        # ============================================================
+        stage1_epochs = int(ts.get('stage1_epochs', 15))
+        stage2_epochs = int(ts.get('stage2_epochs', cfg['train']['epochs']))
+
+        # ---- Stage 1: Coarse Faceness Anchoring (augmentation OFF) ----
+        cfg1 = make_stage_cfg(cfg, stage=1, total_epochs=stage1_epochs)
+        stage1_ckpt = run_stage(
+            cfg1, val_loader, exp_save_path,
+            stage=1, total_epochs=stage1_epochs,
+            use_rotation_aug=False, photo_ceiling=0.0, photo_warmup=0,
+            best_filename="best_stage1.pth",
+            title="Stage 1 — Coarse Faceness Anchoring",
+        )
+
+        # ---- Stage 2: Residual Liveness Prompting (full dual augmentation) ----
+        cfg2 = make_stage_cfg(cfg, stage=2, total_epochs=stage2_epochs)
+        run_stage(
+            cfg2, val_loader, exp_save_path,
+            stage=2, total_epochs=stage2_epochs,
+            use_rotation_aug=cfg['dataset'].get('use_rotation_aug', True),
+            photo_ceiling=photo_cfg.get('ceiling', 0.0),
+            photo_warmup=photo_cfg.get('warmup_epochs', 0),
+            best_filename="best.pth",
+            stage1_ckpt=stage1_ckpt,
+            title="Stage 2 — Residual Liveness Prompting",
+        )
+    else:
+        # ============================================================
+        # Legacy single-stage training (best-by-AUC checkpoint)
+        # ============================================================
+        run_stage(
+            cfg, val_loader, exp_save_path,
+            stage=int(cfg.get('model', {}).get('stage', 0)),
+            total_epochs=cfg['train']['epochs'],
+            use_rotation_aug=cfg['dataset'].get('use_rotation_aug', False),
+            photo_ceiling=photo_cfg.get('ceiling', 0.0),
+            photo_warmup=photo_cfg.get('warmup_epochs', 0),
+            best_filename="best.pth",
+        )
+
 
 if __name__ == "__main__":
     main()

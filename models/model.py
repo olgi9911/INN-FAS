@@ -198,6 +198,115 @@ class PromptLearner(nn.Module):
         suffix = self.token_suffix.unsqueeze(0).expand(self.num_layers, -1, -1, -1)
         return torch.cat([prefix, self.ctx, suffix], dim=2)
 
+
+class TwoStagePromptLearner(nn.Module):
+    """
+    Coarse-to-fine prompt learner for the two-stage curriculum.
+
+    Stage 1 — Coarse Faceness Anchoring:
+        prompt = [V1...] <classname>            classnames = ["face", "spoof face"]
+        Only V1 (`self.ctx1`) is learnable. V1 captures the shared, coarse
+        "faceness" concept.
+
+    Stage 2 — Residual Liveness Prompting:
+        prompt = [V1*] [V2...] <classname>      classnames = ["live face", "spoof face"]
+        V1 (`self.ctx1`) is loaded from Stage 1 and FROZEN; V2 (`self.ctx2`)
+        is newly learnable and encodes the liveness residual. A separate
+        faceness prompt [V1*] face is exposed (`forward_faceness`) so the
+        trainer can regularize the liveness direction (t_live - t_spoof) to
+        be orthogonal to the frozen faceness embedding.
+
+    Context vectors are shared across the two classes (only the classname
+    token differs) and are layer-specific (granularity-aware), matching the
+    rest of the framework.
+    """
+    def __init__(self, cfg, clip_model):
+        super().__init__()
+        self.num_layers = len(cfg['feature_layers'])
+        self.stage = int(cfg.get('stage', 1))
+        dtype = clip_model.dtype
+        ctx_dim = clip_model.ln_final.weight.shape[0]
+
+        if self.stage == 1:
+            self.classnames = cfg.get('stage1_classnames', ["face", "spoof face"])
+        else:
+            self.classnames = cfg.get('stage2_classnames', ["live face", "spoof face"])
+        n_cls = len(self.classnames)
+
+        # ---- V1: shared, layer-specific faceness context ----
+        ctx_init = cfg.get('ctx_init', "")
+        if ctx_init:
+            ctx_init = ctx_init.replace("_", " ")
+            n_ctx1 = len(ctx_init.split(" "))
+            prompt = clip.tokenize(ctx_init)
+            with torch.no_grad():
+                emb = clip_model.token_embedding(prompt).type(dtype)
+            ctx1_vectors = emb[0, 1:1 + n_ctx1, :]                       # [n_ctx1, dim]
+            ctx1_vectors = ctx1_vectors.unsqueeze(0).expand(self.num_layers, -1, -1).clone()
+        else:
+            n_ctx1 = int(cfg.get('n_ctx1', cfg.get('n_ctx', 12)))
+            ctx1_vectors = torch.empty(self.num_layers, n_ctx1, ctx_dim, dtype=dtype)
+            nn.init.normal_(ctx1_vectors, std=0.02)
+        self.n_ctx1 = n_ctx1
+        self.ctx1 = nn.Parameter(ctx1_vectors)                           # [L, n_ctx1, dim]
+
+        # ---- V2: liveness-residual context (Stage 2 only) ----
+        if self.stage == 2:
+            n_ctx2 = int(cfg.get('n_ctx2', 8))
+            ctx2_vectors = torch.empty(self.num_layers, n_ctx2, ctx_dim, dtype=dtype)
+            nn.init.normal_(ctx2_vectors, std=0.02)
+            self.n_ctx2 = n_ctx2
+            self.ctx2 = nn.Parameter(ctx2_vectors)                       # [L, n_ctx2, dim]
+            self.n_ctx = n_ctx1 + n_ctx2
+        else:
+            self.n_ctx2 = 0
+            self.n_ctx = n_ctx1
+
+        # ---- token prefix/suffix for the contrast classnames ----
+        prompt_prefix = " ".join(["X"] * self.n_ctx)
+        prompts = [prompt_prefix + " " + name + "." for name in self.classnames]
+        tokenized = torch.cat([clip.tokenize(p) for p in prompts])
+        with torch.no_grad():
+            emb = clip_model.token_embedding(tokenized).type(dtype)
+        self.register_buffer("token_prefix", emb[:, :1, :])              # [n_cls, 1, dim] (SOS)
+        self.register_buffer("token_suffix", emb[:, 1 + self.n_ctx:, :]) # [n_cls, *, dim]
+        self.tokenized_prompts = tokenized
+
+        # ---- faceness prompt [V1] face (Stage 2 only) for orthogonality ----
+        if self.stage == 2:
+            face_prefix_str = " ".join(["X"] * self.n_ctx1)
+            face_prompt = face_prefix_str + " " + "face" + "."
+            face_tok = clip.tokenize(face_prompt)                        # [1, 77]
+            with torch.no_grad():
+                f_emb = clip_model.token_embedding(face_tok).type(dtype)
+            self.register_buffer("face_prefix", f_emb[:, :1, :])              # [1, 1, dim]
+            self.register_buffer("face_suffix", f_emb[:, 1 + self.n_ctx1:, :])# [1, *, dim]
+            self.face_tokenized = face_tok
+
+    def _assemble(self, prefix, ctx, suffix):
+        # prefix: [n_cls, 1, dim]; ctx: [L, n_cls, n_ctx, dim]; suffix: [n_cls, s, dim]
+        L = self.num_layers
+        prefix = prefix.unsqueeze(0).expand(L, -1, -1, -1)
+        suffix = suffix.unsqueeze(0).expand(L, -1, -1, -1)
+        return torch.cat([prefix, ctx, suffix], dim=2)                   # [L, n_cls, total, dim]
+
+    def forward(self):
+        n_cls = len(self.classnames)
+        if self.stage == 2:
+            ctx = torch.cat([self.ctx1, self.ctx2], dim=1)               # [L, n_ctx, dim]
+        else:
+            ctx = self.ctx1
+        ctx = ctx.unsqueeze(1).expand(-1, n_cls, -1, -1)                 # [L, n_cls, n_ctx, dim]
+        return self._assemble(self.token_prefix, ctx, self.token_suffix)
+
+    def forward_faceness(self):
+        """Faceness prompt [V1] face -> ([L, 1, total, dim], tokenized). Stage 2 only."""
+        if self.stage != 2:
+            return None, None
+        ctx = self.ctx1.unsqueeze(1)                                     # [L, 1, n_ctx1, dim]
+        prompts = self._assemble(self.face_prefix, ctx, self.face_suffix)
+        return prompts, self.face_tokenized
+
 # =================================================================================
 # 3. Main Model
 # =================================================================================
@@ -217,7 +326,13 @@ class CNC_FAS(nn.Module):
         self.feat_layers = cfg['feature_layers']
         
         # 1. Prompt Learner & Text Encoder
-        self.prompt_learner = PromptLearner(cfg, clip_model)
+        # `stage` in {1, 2} selects the two-stage coarse-to-fine prompt learner;
+        # any other value (default 0) keeps the legacy single-stage learner.
+        self.stage = int(cfg.get('stage', 0))
+        if self.stage in (1, 2):
+            self.prompt_learner = TwoStagePromptLearner(cfg, clip_model)
+        else:
+            self.prompt_learner = PromptLearner(cfg, clip_model)
         self.text_encoder = TextEncoder(clip_model)
         self.fnp = NormalityPromotion()
         
@@ -294,10 +409,22 @@ class CNC_FAS(nn.Module):
         L = len(self.feat_layers)
         
         text_features = self.text_encoder(
-            prompts.view(-1, prompts.shape[2], prompts.shape[3]), 
+            prompts.view(-1, prompts.shape[2], prompts.shape[3]),
             tokenized.repeat(L, 1)
         )
         text_features = F.normalize(text_features, dim=-1).view(L, 2, -1)
+
+        # Stage-2 faceness embedding t_face = enc([V1*] face), used by the
+        # liveness-residual orthogonality regularizer. Frozen V1 + frozen text
+        # encoder => effectively constant; the trainer detaches it regardless.
+        t_face = None
+        if getattr(self.prompt_learner, "stage", 0) == 2:
+            face_prompts, face_tok = self.prompt_learner.forward_faceness()
+            face_feat = self.text_encoder(
+                face_prompts.view(-1, face_prompts.shape[2], face_prompts.shape[3]),
+                face_tok.repeat(L, 1)
+            )
+            t_face = F.normalize(face_feat, dim=-1).view(L, -1)   # [L, dim]
 
         # --- B. Fusion & Contraction Mapping ---
         # Fusing the ENTIRE sequence (CLS included)
@@ -387,4 +514,9 @@ class CNC_FAS(nn.Module):
             "z_seq": z_seq,
             # Zero-shot CLIP score — teacher signal for distillation loss.
             "clip_zs_score": clip_zs_score,
+            # Per-layer text embeddings [L, 2, dim] (live, spoof) and the
+            # Stage-2 faceness embedding t_face [L, dim] (None outside Stage 2),
+            # consumed by the liveness-residual orthogonality loss.
+            "text_features": text_features,
+            "t_face": t_face,
         }

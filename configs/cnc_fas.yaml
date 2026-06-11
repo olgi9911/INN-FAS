@@ -54,4 +54,31 @@ lambda_pull: 0.1
 # batch, anchoring the pipeline to CLIP's pretrained knowledge. Both scores
 # are standardized per-batch before MSE so absolute scales don't matter.
 # 0.0 disables. Try 1.0 first; raise if the trained model still drifts.
-lambda_zs_distill: 10.0
+lambda_zs_distill: 10.0 #10.0
+
+# Two-stage coarse-to-fine prompt-learning curriculum. When enabled, a single
+# `python train.py` run executes Stage 1 then Stage 2 with an automatic
+# checkpoint hand-off (Stage 1's best-by-AUC model loads and freezes [V1]).
+#
+#   Stage 1 — Coarse Faceness Anchoring:
+#       prompt [V1...]<face> / <spoof face>; augmentation OFF;
+#       losses = MLE + constraint + distill + zero-shot CLIP.
+#   Stage 2 — Residual Liveness Prompting:
+#       prompt [V1*][V2...]<live face> / <spoof face>; [V1] & CLIP frozen;
+#       full dual (geometric rotation + photometric) augmentation;
+#       losses = MLE + constraint + distill + zero-shot CLIP + pull
+#                + liveness-residual orthogonality.
+#
+# Each stage saves exactly one checkpoint (its highest-AUC model): Stage 1 ->
+# best_stage1.pth (hand-off), Stage 2 -> best.pth (final). Set enabled: false
+# for legacy single-stage training.
+two_stage:
+  enabled: true
+  stage1_epochs: 15          # Stage 1 is fixed-length
+  stage2_epochs: 100         # Stage 2 length (defaults to train.epochs if omitted)
+  n_ctx1: 8                 # length of the shared faceness context [V1]
+  n_ctx2: 8                  # length of the liveness-residual context [V2]
+  # Weight on the liveness-residual orthogonality loss |cos(t_live - t_spoof, t_face)|.
+  lambda_orth: 0.5
+  stage1_classnames: ["face", "spoof face"]
+  stage2_classnames: ["real face", "spoof face"]

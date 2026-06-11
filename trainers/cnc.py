@@ -30,17 +30,28 @@ class CNCTrainer:
             self.model.float()
         elif prec == 'fp16':
             self.model.half()
-            
+
         self.model.to(self.device)
-        
+
+        # Two-stage curriculum: in Stage 2 the Stage-1 faceness tokens [V1]
+        # (prompt_learner.ctx1) are frozen before the optimizer is built so
+        # they are excluded from the parameter groups. The CLIP encoder is
+        # frozen in the model regardless. Stage 0 == legacy single-stage.
+        self.stage = int(model_cfg.get('stage', 0))
+        if self.stage == 2 and hasattr(self.model.prompt_learner, 'ctx1'):
+            self.model.prompt_learner.ctx1.requires_grad_(False)
+            print("Stage 2: froze Stage-1 [V1] tokens (prompt_learner.ctx1)")
+
         # 4. Optimizer Setup
-        # We optimize: Prompts, Fusion, INN, Decoder, AND Layer Projectors
+        # We optimize: Prompts, Fusion, INN, Decoder, AND Layer Projectors.
+        # Frozen parameters (e.g. Stage-1 [V1] in Stage 2) are filtered out.
         params = list(self.model.prompt_learner.parameters()) + \
                  list(self.model.fusion.parameters()) + \
                  list(self.model.inn.parameters()) + \
                  list(self.model.decoder.parameters()) + \
                  list(self.model.layer_projectors.parameters())
-        
+        params = [p for p in params if p.requires_grad]
+
         lr = self.train_cfg.get('lr', 0.002)
         print(f"Optimizer LR: {lr}")
 
@@ -83,6 +94,33 @@ class CNCTrainer:
         # CLIP's pretrained alignment rather than drifting into a
         # CIM-specific manifold. 0.0 disables.
         self.lambda_zs_distill = self.cfg.get('lambda_zs_distill', 0.0)
+
+        # Liveness-residual orthogonality weight (Stage 2). Regularizes the
+        # liveness direction d = t_live - t_spoof to be orthogonal to the
+        # frozen faceness embedding t_face by minimizing |cos(d, t_face)|.
+        # Inactive when t_face is absent (Stage 1 / legacy) or weight is 0.
+        self.lambda_orth = self.cfg.get('lambda_orth', 0.0)
+
+    def load_stage1_checkpoint(self, path):
+        """
+        Stage-1 -> Stage-2 hand-off. Loads the shared modules (fusion, INN,
+        decoder, layer projectors) from the Stage-1 best checkpoint as a warm
+        start, copies the learned [V1] faceness tokens into the Stage-2 prompt
+        learner, and keeps [V1] frozen. The prompt buffers differ between
+        stages (different classnames / ctx length), so they are skipped.
+        """
+        sd = torch.load(path, map_location=self.device)
+        # Load everything except the prompt learner (shapes/buffers differ).
+        shared = {k: v for k, v in sd.items() if not k.startswith('prompt_learner.')}
+        missing, unexpected = self.model.load_state_dict(shared, strict=False)
+        # Copy the frozen Stage-1 [V1] tokens.
+        if 'prompt_learner.ctx1' in sd:
+            self.model.prompt_learner.ctx1.data.copy_(
+                sd['prompt_learner.ctx1'].to(self.device)
+            )
+        else:
+            print(f"Warning: 'prompt_learner.ctx1' not found in {path}; [V1] left at init.")
+        self.model.prompt_learner.ctx1.requires_grad_(False)
 
     def compute_loss(self, output, label, num_pairs=0):
         """
@@ -175,6 +213,22 @@ class CNCTrainer:
             loss_pull = torch.tensor(0.0, device=maps.device)
 
         # ======================================================================
+        # 5. Liveness-Residual Orthogonality (Stage 2)
+        # ======================================================================
+        # Push the liveness direction d = t_live - t_spoof orthogonal to the
+        # frozen faceness embedding t_face, so the residual [V2] prompt encodes
+        # liveness cues rather than re-encoding coarse faceness. Per-layer
+        # |cos| averaged over layers. t_face is treated as a constant target.
+        if self.lambda_orth > 0 and output.get("t_face") is not None and "text_features" in output:
+            tf = output["text_features"]            # [L, 2, dim]
+            t_face = output["t_face"].detach()       # [L, dim]
+            d = tf[:, 0, :] - tf[:, 1, :]            # [L, dim]
+            cos = F.cosine_similarity(d, t_face, dim=-1)  # [L]
+            loss_orth = cos.abs().mean()
+        else:
+            loss_orth = torch.tensor(0.0, device=maps.device)
+
+        # ======================================================================
         # Total Loss
         # ======================================================================
         total_loss = (
@@ -183,6 +237,7 @@ class CNCTrainer:
             + self.lambda_mle * loss_mle
             + self.lambda_pull * loss_pull
             + self.lambda_zs_distill * loss_zs
+            + self.lambda_orth * loss_orth
         )
 
         return total_loss, {
@@ -194,6 +249,7 @@ class CNCTrainer:
             "mle": loss_mle.item(),
             "pull": loss_pull.item(),
             "zs": loss_zs.item(),
+            "orth": loss_orth.item(),
         }
 
     def train_epoch(self, train_loader, epoch):
@@ -208,6 +264,7 @@ class CNCTrainer:
             "mle": 0.0,
             "pull": 0.0,
             "zs": 0.0,
+            "orth": 0.0,
         }
         # pbar = tqdm.tqdm(train_loader, desc=f"Epoch {epoch}", leave=False)
 
