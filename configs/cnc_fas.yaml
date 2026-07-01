@@ -67,7 +67,7 @@ lambda_zs_distill: 10.0 #10.0
 #       prompt [V1*][V2...]<live face> / <spoof face>; [V1] & CLIP frozen;
 #       full dual (geometric rotation + photometric) augmentation;
 #       losses = MLE + constraint + distill + zero-shot CLIP + pull
-#                + liveness-residual orthogonality.
+#                + patch-level liveness consistency.
 #
 # Each stage saves exactly one checkpoint (its highest-AUC model): Stage 1 ->
 # best_stage1.pth (hand-off), Stage 2 -> best.pth (final). Set enabled: false
@@ -78,7 +78,7 @@ two_stage:
   stage2_epochs: 100         # Stage 2 length (defaults to train.epochs if omitted)
   n_ctx1: 8                 # length of the shared faceness context [V1]
   n_ctx2: 8                  # length of the liveness-residual context [V2]
-  # Weight on the liveness-residual orthogonality loss |cos(t_live - t_spoof, t_face)|.
-  lambda_orth: 0.5
+  # Weight on the patch-level liveness consistency loss (1/N) sum_p (1 - cos(z^p, z_bar)).
+  lambda_patch: 0.5
   stage1_classnames: ["face", "spoof face"]
   stage2_classnames: ["real face", "spoof face"]

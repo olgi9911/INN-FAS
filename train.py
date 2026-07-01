@@ -32,7 +32,7 @@ def print_header(title="CNC-FAS Model Training"):
     print(f"{' ' * 43}** Starting {title}! **")
     print("-" * 132)
     # Valid: APCER, BPCER, HTER, AUC
-    # Train: LR, Distill, Const, MLE, ZS, Pull, Orth, Total
+    # Train: LR, Distill, Const, MLE, ZS, Pull, Patch, Total
     h_epoch = "| epoch |"
     h_valid = f" { 'VALID':^26} |"
     h_train = f" { 'Train':^58} |"
@@ -41,7 +41,7 @@ def print_header(title="CNC-FAS Model Training"):
     print(h_epoch + h_valid + h_train + h_best + h_time)
 
     sub_valid = "APCER  BPCER   HTER    AUC"
-    sub_train = "   lr     L_dis  L_con  L_mle  L_zs  L_pull L_ort  L_tot"
+    sub_train = "   lr     L_dis  L_con  L_mle  L_zs  L_pull L_pat  L_tot"
     sub_best  = " HTER     AUC "
     print(f"|       | {sub_valid} | {sub_train} | {sub_best} |               |")
     print("-" * 132)
@@ -121,7 +121,7 @@ def run_stage(cfg, val_loader, exp_save_path, *, stage, total_epochs,
             train_str = (
                 f"{current_lr:.6f}  {fl(loss_dict['distill'])}  {fl(l_cons)}  "
                 f"{fl(loss_dict['mle'])}  {fl(loss_dict.get('zs', 0.0))}  "
-                f"{fl(loss_dict.get('pull', 0.0))}  {fl(loss_dict.get('orth', 0.0))}  "
+                f"{fl(loss_dict.get('pull', 0.0))}  {fl(loss_dict.get('patch', 0.0))}  "
                 f"{fl(loss_dict['loss'])}"
             )
 
@@ -151,8 +151,8 @@ def make_stage_cfg(cfg, stage, total_epochs):
     if 'stage2_classnames' in ts:
         m['stage2_classnames'] = ts['stage2_classnames']
 
-    # Orthogonality only applies to Stage 2.
-    stage_cfg['lambda_orth'] = ts.get('lambda_orth', 0.5) if stage == 2 else 0.0
+    # Patch-level liveness consistency only applies to Stage 2.
+    stage_cfg['lambda_patch'] = ts.get('lambda_patch', 0.5) if stage == 2 else 0.0
     return stage_cfg
 
 

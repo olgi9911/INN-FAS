@@ -95,11 +95,11 @@ class CNCTrainer:
         # CIM-specific manifold. 0.0 disables.
         self.lambda_zs_distill = self.cfg.get('lambda_zs_distill', 0.0)
 
-        # Liveness-residual orthogonality weight (Stage 2). Regularizes the
-        # liveness direction d = t_live - t_spoof to be orthogonal to the
-        # frozen faceness embedding t_face by minimizing |cos(d, t_face)|.
-        # Inactive when t_face is absent (Stage 1 / legacy) or weight is 0.
-        self.lambda_orth = self.cfg.get('lambda_orth', 0.0)
+        # Patch-level liveness consistency weight (Stage 2). Pulls every patch
+        # latent z^p toward the sample's mean patch latent z_bar by minimizing
+        # (1 - cos(z^p, z_bar)) averaged over patches, encouraging a spatially
+        # consistent liveness representation. Applied only in Stage 2.
+        self.lambda_patch = self.cfg.get('lambda_patch', 0.0)
 
     def load_stage1_checkpoint(self, path):
         """
@@ -213,20 +213,19 @@ class CNCTrainer:
             loss_pull = torch.tensor(0.0, device=maps.device)
 
         # ======================================================================
-        # 5. Liveness-Residual Orthogonality (Stage 2)
+        # 5. Patch-Level Liveness Consistency (Stage 2)
         # ======================================================================
-        # Push the liveness direction d = t_live - t_spoof orthogonal to the
-        # frozen faceness embedding t_face, so the residual [V2] prompt encodes
-        # liveness cues rather than re-encoding coarse faceness. Per-layer
-        # |cos| averaged over layers. t_face is treated as a constant target.
-        if self.lambda_orth > 0 and output.get("t_face") is not None and "text_features" in output:
-            tf = output["text_features"]            # [L, 2, dim]
-            t_face = output["t_face"].detach()       # [L, dim]
-            d = tf[:, 0, :] - tf[:, 1, :]            # [L, dim]
-            cos = F.cosine_similarity(d, t_face, dim=-1)  # [L]
-            loss_orth = cos.abs().mean()
+        # L_patch = (1/N) * sum_p (1 - cos(z^p, z_bar)), where z^p is the p-th
+        # patch latent and z_bar is the per-sample mean patch latent. Pulls the
+        # patch latents toward their common centroid so liveness is encoded
+        # consistently across the spatial grid. Stage 2 only.
+        if self.stage == 2 and self.lambda_patch > 0 and "z_seq" in output:
+            z_patch = output["z_seq"][:, 1:, :]                   # [B, N, C] (drop CLS)
+            z_bar = z_patch.mean(dim=1, keepdim=True)             # [B, 1, C]
+            cos_p = F.cosine_similarity(z_patch, z_bar, dim=-1)   # [B, N]
+            loss_patch = (1.0 - cos_p).mean()
         else:
-            loss_orth = torch.tensor(0.0, device=maps.device)
+            loss_patch = torch.tensor(0.0, device=maps.device)
 
         # ======================================================================
         # Total Loss
@@ -237,7 +236,7 @@ class CNCTrainer:
             + self.lambda_mle * loss_mle
             + self.lambda_pull * loss_pull
             + self.lambda_zs_distill * loss_zs
-            + self.lambda_orth * loss_orth
+            + self.lambda_patch * loss_patch
         )
 
         return total_loss, {
@@ -249,7 +248,7 @@ class CNCTrainer:
             "mle": loss_mle.item(),
             "pull": loss_pull.item(),
             "zs": loss_zs.item(),
-            "orth": loss_orth.item(),
+            "patch": loss_patch.item(),
         }
 
     def train_epoch(self, train_loader, epoch):
@@ -264,7 +263,7 @@ class CNCTrainer:
             "mle": 0.0,
             "pull": 0.0,
             "zs": 0.0,
-            "orth": 0.0,
+            "patch": 0.0,
         }
         # pbar = tqdm.tqdm(train_loader, desc=f"Epoch {epoch}", leave=False)
 
