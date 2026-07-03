@@ -91,8 +91,8 @@ class denoise_net(nn.Module):
                 )
                 flow_net.append(flow)
         self.flow_net=nn.ModuleList(flow_net)
-        # self.prior= LearnableNormal(channels)
-        self.prior = LearnableGaussianMixture(channels, num_centers=10)
+        self.prior= LearnableNormal(channels)
+        # self.prior = LearnableGaussianMixture(channels, num_centers=10)
 
     def f(self, x: Tensor):
         for i in range(self.num_modules):
@@ -139,12 +139,15 @@ class denoise_net(nn.Module):
         for i in range(self.num_modules):
             z, log_det = self.flow_net[i].forward(z, log_det)
 
-        log_prior_main, log_prior_mixture = self.prior(z)
+        log_prior = self.prior(z)
+        # log_prior_main, log_prior_mixture = self.prior(z)
 
         # log p(x) = log p(z) + log|det J_f|
-        log_post = log_prior_main + log_det
+        log_post = log_prior + log_det
+        # log_post = log_prior_main + log_det
 
-        return z, log_prior_main, log_prior_mixture, log_post
+        return z, log_prior, log_post
+        # return z, log_prior_main, log_prior_mixture, log_post
 
 class LearnableNormal(nn.Module):
     def __init__(self, dim: int):

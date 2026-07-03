@@ -1,0 +1,84 @@
+dataset:
+  root_path: "/shared"
+  test_path: "/shared"
+  source: 'oci'    # c, i, o, m, ci, ..., cio, ..., ciom
+  target: 'm'    # c, i, o, m, ci, ..., cio, ..., ciom
+  num_workers: 8
+  # FAS_AUG-based rotation augmentation. When enabled, training pulls live
+  # PNGs from `rotation_root/<Domain>/real/` and pairs each with a randomly
+  # selected rotation (90/180/270) from `rotation_root/<Domain>/rotation/`.
+  use_rotation_aug: true
+  rotation_root: "/shared/FAS_AUG"
+
+model:
+  backbone: "ViT-B/16"      # Options: ViT-B/16, ViT-L/14
+  feature_layers: [3, 4, 5]
+  n_ctx: 12                 # Length of learnable prompt
+  # CoOp-style natural-text init for the learnable prompt context. Anchors
+  # prompts near CLIP's text-image alignment instead of random vectors.
+  # When set, n_ctx is overridden by the token count of this string.
+  ctx_init: "a photo of a"  # Empty string = random init (legacy behavior)
+  # Fixed prompts used by the zero-shot CLIP head (model output
+  # `clip_zs_score`). The pair below was the diagnostic's strongest signal.
+  zs_live_prompts:
+    - "a photo of a real human face"
+  zs_spoof_prompts:
+    - "a photo of a printed face on paper"
+
+train:
+  precision: "fp32"      # Options: "amp" or "fp32"
+  batch_size: 32
+  epochs: 100
+  seed: 42
+  lr: 0.0005
+  output_dir: "output"
+  save_every: 5             # Save checkpoint every N epochs
+  eval_every: 1             # Evaluate every N epochs
+
+optimizer:
+  type: "adam"
+  weight_decay: 0.000001
+
+# Progressive photometric augmentation. Starts at zero intensity for
+# `warmup_epochs` (letting the model learn clean low-level features first),
+# then cosine-ramps to `ceiling` over the remaining epochs. 0.0 disables.
+photometric_aug:
+  ceiling: 0.5
+  warmup_epochs: 0
+
+# Weight on the rotation pull-together constraint (live ↔ rotated INN latent).
+lambda_pull: 0.1
+
+# Zero-shot CLIP distillation weight. Constrains the trained spoof_score to
+# rank-correlate with CLIP's zero-shot text-image score on each training
+# batch, anchoring the pipeline to CLIP's pretrained knowledge. Both scores
+# are standardized per-batch before MSE so absolute scales don't matter.
+# 0.0 disables. Try 1.0 first; raise if the trained model still drifts.
+lambda_zs_distill: 10.0 #10.0
+
+# Two-stage coarse-to-fine prompt-learning curriculum. When enabled, a single
+# `python train.py` run executes Stage 1 then Stage 2 with an automatic
+# checkpoint hand-off (Stage 1's best-by-AUC model loads and freezes [V1]).
+#
+#   Stage 1 — Coarse Faceness Anchoring:
+#       prompt [V1...]<face> / <spoof face>; augmentation OFF;
+#       losses = MLE + constraint + distill + zero-shot CLIP.
+#   Stage 2 — Residual Liveness Prompting:
+#       prompt [V1*][V2...]<live face> / <spoof face>; [V1] & CLIP frozen;
+#       full dual (geometric rotation + photometric) augmentation;
+#       losses = MLE + constraint + distill + zero-shot CLIP + pull
+#                + patch-level liveness consistency.
+#
+# Each stage saves exactly one checkpoint (its highest-AUC model): Stage 1 ->
+# best_stage1.pth (hand-off), Stage 2 -> best.pth (final). Set enabled: false
+# for legacy single-stage training.
+two_stage:
+  enabled: true
+  stage1_epochs: 20          # Stage 1 is fixed-length
+  stage2_epochs: 50         # Stage 2 length (defaults to train.epochs if omitted)
+  n_ctx1: 8                 # length of the shared faceness context [V1]
+  n_ctx2: 8                  # length of the liveness-residual context [V2]
+  # Weight on the patch-level liveness consistency loss (1/N) sum_p (1 - cos(z^p, z_bar)).
+  lambda_patch: 0.5
+  stage1_classnames: ["face", "spoof face"]
+  stage2_classnames: ["real face", "spoof face"]

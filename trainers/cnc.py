@@ -109,7 +109,7 @@ class CNCTrainer:
         learner, and keeps [V1] frozen. The prompt buffers differ between
         stages (different classnames / ctx length), so they are skipped.
         """
-        sd = torch.load(path, map_location=self.device)
+        sd = torch.load(path, map_location=self.device, weights_only=True)
         # Load everything except the prompt learner (shapes/buffers differ).
         shared = {k: v for k, v in sd.items() if not k.startswith('prompt_learner.')}
         missing, unexpected = self.model.load_state_dict(shared, strict=False)
@@ -135,9 +135,9 @@ class CNCTrainer:
         layer_logits = output["layer_logits"] # List of {enc, dec}
         maps = output["anomaly_maps"]         # [B, L, H, W]
         # router_logits = output["router_logits"]
-        # log_prior = output["log_prior"]
-        log_prior_main = output["log_prior_main"]
-        log_prior_mixture = output["log_prior_mixture"]
+        log_prior = output["log_prior"]
+        # log_prior_main = output["log_prior_main"]
+        # log_prior_mixture = output["log_prior_mixture"]
         log_post = output["log_post"]
         
         # ======================================================================
@@ -168,13 +168,14 @@ class CNCTrainer:
         # loss_moe = (std_imp / mean_imp) ** 2
 
         # loss_mle = -torch.mean(log_prior) - torch.mean(log_post)
-        log_det_J_forward = log_post - log_prior_main  # URD inverse J → HGAD forward J conversion
+        # log_det_J_forward = log_post - log_prior_main  # URD inverse J → HGAD forward J conversion
 
         constant = (self.model.vit_width / 2) * math.log(2 * math.pi)
-        loss_main = -torch.mean(log_post) + constant #/ self.model.vit_width
+        # loss_main = -torch.mean(log_post) + constant #/ self.model.vit_width
         # loss_main = -torch.mean(log_post)
-        loss_mixture   = -torch.mean(log_prior_mixture + log_det_J_forward.detach()) #/ self.model.vit_width
-        loss_mle  = loss_main + self.lambda_mixture * loss_mixture
+        # loss_mixture   = -torch.mean(log_prior_mixture + log_det_J_forward.detach()) #/ self.model.vit_width
+        # loss_mle  = loss_main + self.lambda_mixture * loss_mixture
+        loss_mle = -torch.mean(log_post) + constant
                 
         loss_mle /= self.model.vit_width
         
