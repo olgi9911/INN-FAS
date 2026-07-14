@@ -69,9 +69,11 @@ lambda_zs_distill: 10.0 #10.0
 #       losses = MLE + constraint + distill + zero-shot CLIP + pull
 #                + patch-level liveness consistency.
 #
-# Each stage saves exactly one checkpoint (its highest-AUC model): Stage 1 ->
-# best_stage1.pth (hand-off), Stage 2 -> best.pth (final). Set enabled: false
-# for legacy single-stage training.
+# Each stage keeps one checkpoint (its highest-AUC model): Stage 1 ->
+# best_stage1.pth (hand-off), Stage 2 -> best.pth (final). At the end of the run
+# a Stage-1 vs Stage-2 t-SNE is drawn (see `tsne` below) and then BOTH
+# checkpoints are deleted to save disk, unless `--save_ckpt` is passed. Set
+# enabled: false for legacy single-stage training.
 two_stage:
   enabled: true
   stage1_epochs: 15          # Stage 1 is fixed-length
@@ -82,3 +84,13 @@ two_stage:
   lambda_patch: 0.5
   stage1_classnames: ["face", "spoof face"]
   stage2_classnames: ["real face", "spoof face"]
+
+# End-of-run t-SNE visualization of the two-stage separation gain. After Stage 2
+# the best Stage-1 and Stage-2 models are run over the target/test set and a
+# side-by-side t-SNE (live vs spoof, each panel titled with AUC/HTER) is saved to
+# the run dir as tsne_two_stage_<feat>.png. Rendering reads the checkpoints only;
+# no model is saved. Omit this block to accept the defaults below.
+tsne:
+  enabled: true
+  feats: [proj, zseq]   # proj = CLIP-aligned CLS (clusters); zseq = post-INN latent
+  pool: patch             # z_seq pooling for the zseq figure: cls | patch | all

@@ -156,6 +156,56 @@ def make_stage_cfg(cfg, stage, total_epochs):
     return stage_cfg
 
 
+def finalize_two_stage(cfg, val_loader, exp_save_path, stage1_ckpt, stage2_ckpt):
+    """
+    End-of-run hook for a two-stage curriculum:
+
+      1. Renders the Stage-1 vs Stage-2 t-SNE (one figure per `tsne.feats`) from
+         the two best-by-AUC checkpoints, showing the two-stage separation gain.
+      2. Unless `--save_ckpt` was passed, deletes best_stage1.pth and best.pth
+         to save disk — but only after a figure was produced, so a render error
+         never destroys the checkpoints (re-run tools/tsne_inn.py by hand then).
+
+    The `tsne` config section is optional:
+        tsne:
+          enabled: true            # default true
+          feats: [proj, zseq]      # which representations to plot
+          pool: cls                # z_seq pooling for the zseq figure
+    """
+    tsne_cfg = cfg.get('tsne', {})
+    device = cfg.get('train', {}).get('device', 'cuda')
+    rendered = []
+    if tsne_cfg.get('enabled', True):
+        feats = tsne_cfg.get('feats', ['proj', 'zseq'])
+        pool = tsne_cfg.get('pool', 'cls')
+        try:
+            from tools.tsne_inn import render_two_stage_figures
+            rendered = render_two_stage_figures(
+                cfg, val_loader, stage1_ckpt, stage2_ckpt, device,
+                feats=feats, pool=pool, out_dir=exp_save_path,
+            )
+            for p in rendered:
+                print(f"[t-SNE] saved {p}")
+        except Exception as e:
+            print(f"[t-SNE] visualization failed ({type(e).__name__}: {e}); "
+                  f"keeping checkpoints so it can be re-run.")
+
+    # Disk cleanup. save_ckpt is a store_true CLI flag (default False), so the
+    # default is to NOT keep the ~600MB checkpoints once the figure exists.
+    if cfg.get('train', {}).get('save_ckpt', False):
+        return
+    if not rendered:
+        print("[cleanup] no t-SNE figure produced; keeping checkpoints.")
+        return
+    for p in (stage1_ckpt, stage2_ckpt):
+        try:
+            if p and os.path.exists(p):
+                os.remove(p)
+                print(f"[cleanup] removed checkpoint {p}")
+        except OSError as e:
+            print(f"[cleanup] could not remove {p}: {e}")
+
+
 def main():
     # 1. Load Config (Merging args + yaml + generating exp name)
     cfg = load_config()
@@ -220,7 +270,7 @@ def main():
 
         # ---- Stage 2: Residual Liveness Prompting (full dual augmentation) ----
         cfg2 = make_stage_cfg(cfg, stage=2, total_epochs=stage2_epochs)
-        run_stage(
+        stage2_ckpt = run_stage(
             cfg2, val_loader, exp_save_path,
             stage=2, total_epochs=stage2_epochs,
             use_rotation_aug=cfg['dataset'].get('use_rotation_aug', True),
@@ -230,6 +280,10 @@ def main():
             stage1_ckpt=stage1_ckpt,
             title="Stage 2 — Residual Liveness Prompting",
         )
+
+        # ---- Post-run: draw the Stage-1 vs Stage-2 t-SNE, then (by default)
+        # drop the two large checkpoints so runs don't accumulate on disk. ----
+        finalize_two_stage(cfg, val_loader, exp_save_path, stage1_ckpt, stage2_ckpt)
     else:
         # ============================================================
         # Legacy single-stage training (best-by-AUC checkpoint)
