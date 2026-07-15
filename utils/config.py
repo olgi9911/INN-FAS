@@ -13,6 +13,7 @@ def parse_args():
     parser.add_argument('--target', type = str, default = None, help = 'target dataset')
     parser.add_argument('--save_ckpt', action='store_true', help = 'Whether to save checkpoints during training')
     parser.add_argument('--seed', type = int, default=42, help = 'Random seed for reproducibility (used with --randomize)')
+    parser.add_argument('--unseen', type = str, default=None, help = 'Specify unseen attack type for testing (e.g., print, replay)')
 
     args = parser.parse_args()
     return args
@@ -34,10 +35,11 @@ def load_config():
         config['dataset']['source'] = args.source
     if args.target is not None:
         config['dataset']['target'] = args.target
+    if args.unseen is not None:
+        config['dataset']['unseen'] = args.unseen
     
     config['train']['save_ckpt'] = args.save_ckpt
     config['train']['seed'] = args.seed
-
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     config['name'] = f"INN_{config['dataset']['source']}_to_{config['dataset']['target']}_{timestamp}"
     

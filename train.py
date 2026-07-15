@@ -237,6 +237,7 @@ def main():
     val_set = FASDataset(
         root_dir=cfg['dataset']['test_path'],
         protocol=cfg['dataset']['target'],
+        unseen=cfg['dataset'].get('unseen', None)
     )
     val_loader = DataLoader(
         val_set,

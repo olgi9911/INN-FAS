@@ -16,6 +16,10 @@ FAS_AUG_DOMAIN_MAP = {
     'C': 'Casia',
     'I': 'Idiap',
     'M': 'Msu',
+    'partial': 'partial',
+    'D': 'D',
+    'H': 'H',
+    'U': 'U',
 }
 FAS_AUG_ROTATION_ANGLES = ['90', '180', '270']
 
@@ -39,7 +43,7 @@ class FASDataset(Dataset):
     """
 
     def __init__(self, root_dir, protocol, transform=None, live_only=False,
-                 use_rotation_aug=False, rotation_root=None):
+                 unseen=None, use_rotation_aug=False, rotation_root=None):
         """
         Args:
             root_dir (string): Root directory containing the 'domain-generalization' folder.
@@ -56,6 +60,7 @@ class FASDataset(Dataset):
         self.root_dir = Path(root_dir)
         self.transform = transform
         self.live_only = live_only
+        self.unseen = unseen
         self.photo_intensity = 0.0
         self.use_rotation_aug = use_rotation_aug and live_only
         self.rotation_root = Path(rotation_root) if rotation_root is not None else None
@@ -67,10 +72,18 @@ class FASDataset(Dataset):
             'D': '3DMAD',
             'H': 'HKBUv1+',
             'U': 'casia_3d',
+            'partial': 'partial',
             'paper_glasses' : 'paper_glasses_RGB',
             'mask_silicone' : 'mask_silicone_RGB',
             'funny_eyes' : 'funny_eyes_RGB',
         }
+
+        # `protocol` is normally a list of codes, but train.py/config.py pass it
+        # through as a single string (e.g. "OCMI" or "paper_glasses"). A string
+        # that already names one protocol is kept whole; otherwise fall back to
+        # splitting into single-letter codes for backward compatibility.
+        if isinstance(protocol, str):
+            protocol = [protocol] if protocol in self.protocol_map else list(protocol)
 
         # ---- Rotation-augmented training mode -------------------------------
         # When enabled, training data is read as PNG files from FAS_AUG. Each
@@ -121,6 +134,10 @@ class FASDataset(Dataset):
                 data_path = self.root_dir / "3Dmask"
                 live_path = data_path / f"{base_name}_images_live.npy"
                 spoof_path = data_path / f"{base_name}_images_spoof.npy"
+            elif p == 'partial':
+                data_path = self.root_dir / "padisi" / "partial" / "train"
+                live_path = data_path / "live_RGB.npy"
+                spoof_path = data_path / "entire_spoof_RGB.npy"
             elif p in ['paper_glasses', 'mask_silicone', 'funny_eyes']:
                 data_path = self.root_dir / "padisi" / "partial" / "test"
                 live_path = data_path / "live_RGB.npy"
@@ -129,6 +146,13 @@ class FASDataset(Dataset):
                 data_path = self.root_dir / "domain-generalization"
                 live_path = data_path / f"{base_name}_images_live.npy"
                 spoof_path = data_path / f"{base_name}_images_spoof.npy"
+
+                if self.unseen == 'print' and not self.live_only:
+                    print(f"Loading print images from {base_name} for unseen print attack protocol testing")
+                    spoof_path = data_path / f"{base_name}_print_images.npy"
+                elif self.unseen == 'replay' and not self.live_only:
+                    print(f"Loading replay images from {base_name} for unseen replay attack protocol testing")
+                    spoof_path = data_path / f"{base_name}_replay_images.npy"
 
             if live_path.exists():
                 live_data = np.load(live_path)

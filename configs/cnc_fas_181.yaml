@@ -75,10 +75,20 @@ lambda_zs_distill: 10.0 #10.0
 two_stage:
   enabled: true
   stage1_epochs: 20          # Stage 1 is fixed-length
-  stage2_epochs: 50         # Stage 2 length (defaults to train.epochs if omitted)
+  stage2_epochs: 40         # Stage 2 length (defaults to train.epochs if omitted)
   n_ctx1: 8                 # length of the shared faceness context [V1]
   n_ctx2: 8                  # length of the liveness-residual context [V2]
   # Weight on the patch-level liveness consistency loss (1/N) sum_p (1 - cos(z^p, z_bar)).
   lambda_patch: 0.5
   stage1_classnames: ["face", "spoof face"]
   stage2_classnames: ["real face", "spoof face"]
+
+# End-of-run t-SNE visualization of the two-stage separation gain. After Stage 2
+# the best Stage-1 and Stage-2 models are run over the target/test set and a
+# side-by-side t-SNE (live vs spoof, each panel titled with AUC/HTER) is saved to
+# the run dir as tsne_two_stage_<feat>.png. Rendering reads the checkpoints only;
+# no model is saved. Omit this block to accept the defaults below.
+tsne:
+  enabled: true
+  feats: [proj, zseq]   # proj = CLIP-aligned CLS (clusters); zseq = post-INN latent
+  pool: patch             # z_seq pooling for the zseq figure: cls | patch | all
